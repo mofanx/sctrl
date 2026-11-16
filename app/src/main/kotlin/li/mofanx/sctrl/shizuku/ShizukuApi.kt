@@ -103,8 +103,8 @@ class ShizukuContext(
         packageManager ?: return
         appOpsService ?: return
         if (isAdbRestricted) return
-        appOpsService.allowAllSelfMode()
-        packageManager.allowAllSelfPermission()
+        runCatching { appOpsService.allowAllSelfMode() }
+        runCatching { packageManager.allowAllSelfPermission() }
     }
 
     @WorkerThread

@@ -81,14 +81,19 @@ class SafePackageManager(private val value: IPackageManager) {
         if (canUseGetInstalledApps && !canQueryPkgState.value) {
             try {
                 grantSelfPermission("com.android.permission.GET_INSTALLED_APPS", skipCheck = true)
-            } catch (_: IllegalArgumentException) {
+            } catch (_: Exception) {
                 canUseGetInstalledApps = false
             }
         }
-        grantSelfPermission(Manifest_permission_GET_APP_OPS_STATS)
-        grantSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS)
-        if (AndroidTarget.TIRAMISU) {
-            grantSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+        listOfNotNull(
+            Manifest_permission_GET_APP_OPS_STATS,
+            Manifest.permission.WRITE_SECURE_SETTINGS,
+            if (AndroidTarget.TIRAMISU) Manifest.permission.POST_NOTIFICATIONS else null,
+        ).forEach { name ->
+            try {
+                grantSelfPermission(name)
+            } catch (_: Exception) {
+            }
         }
     }
 }
