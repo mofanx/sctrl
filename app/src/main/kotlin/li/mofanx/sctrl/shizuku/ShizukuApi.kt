@@ -100,11 +100,11 @@ class ShizukuContext(
     )
 
     fun grantSelf() {
-        packageManager ?: return
-        appOpsService ?: return
+        val pm = packageManager ?: return
+        val aops = appOpsService ?: return
         if (isAdbRestricted) return
-        runCatching { appOpsService.allowAllSelfMode() }
-        runCatching { packageManager.allowAllSelfPermission() }
+        runCatching { aops.allowAllSelfMode() }
+        runCatching { pm.allowAllSelfPermission() }
     }
 
     @WorkerThread
