@@ -30,13 +30,28 @@ object ScreenControlHelper {
     private var guardThread: Thread? = null
 
     /**
-     * 查询当前是否处于持续息屏模式
+     * 查询当前是否仍处于息屏模式。
+     *
+     * 如果用户已经通过电源键手动点亮屏幕，即使 keepScreenOff 标记尚未清除，
+     * 这里也应返回 false，避免 UI/API 状态与实际屏幕电源状态不一致。
      */
-    fun isKeepingScreenOff(): Boolean = keepScreenOff.get()
+    fun isKeepingScreenOff(): Boolean {
+        if (!keepScreenOff.get()) return false
+        return when (queryScreenPowerSnapshot().displayPoweredOn) {
+            true -> {
+                keepScreenOff.set(false)
+                false
+            }
+            false, null -> true
+        }
+    }
 
     /**
-     * 启动/停止屏幕关闭守护
-     * 开启后会每 2 秒检查屏幕状态，如果屏幕被系统唤醒则重新关闭
+     * 启动/停止屏幕关闭守护。
+     *
+     * 系统保持 Awake 时，如果触摸、通知或输入注入把屏幕重新点亮，守护会重新关闭屏幕。
+     * 一旦系统进入非 Awake（通常是用户主动按电源键锁屏），守护自动退出，
+     * 这样用户再按一次电源键就能正常亮屏，API 亮屏也不会被守护抢回。
      */
     private fun startScreenOffGuard() {
         if (guardThread?.isAlive == true) return
@@ -45,15 +60,18 @@ object ScreenControlHelper {
             Log.d(TAG, "screen off guard started")
             while (keepScreenOff.get()) {
                 try {
-                    Thread.sleep(1500)
+                    Thread.sleep(1200)
                     if (!keepScreenOff.get()) break
-                    // 检查屏幕是否已被唤醒（通过查询 display state）
-                    val state = execShell("dumpsys display | grep 'mScreenState'")
-                        .result.trim()
-                    // mScreenState=ON 表示屏幕已亮
-                    if (state.contains("ON", ignoreCase = true)) {
+                    val snapshot = queryScreenPowerSnapshot()
+                    if (!snapshot.systemAwake) {
+                        Log.d(TAG, "system is no longer awake, stop screen off guard")
+                        resetCmdDisplayPowerOverride()
+                        restoreScreenOffTimeoutForDisplay("system sleep")
+                        keepScreenOff.set(false)
+                        break
+                    }
+                    if (snapshot.displayPoweredOn == true) {
                         Log.d(TAG, "screen was woken up, re-applying power-off")
-                        // 重新关屏
                         val ok = trySetDisplayPowerModeViaSurfaceControl(true)
                         if (!ok) {
                             execShell("cmd display power-off 0")
@@ -73,6 +91,37 @@ object ScreenControlHelper {
         keepScreenOff.set(false)
         guardThread?.interrupt()
         guardThread = null
+    }
+
+    private data class ScreenPowerSnapshot(
+        val systemAwake: Boolean,
+        val displayPoweredOn: Boolean?,
+    )
+
+    private fun queryScreenPowerSnapshot(): ScreenPowerSnapshot {
+        val output = execShell(
+            "dumpsys power | grep 'mWakefulness='\n" +
+                "dumpsys SurfaceFlinger | grep -E 'powerMode=|isPoweredOn='"
+        ).result
+        val wakefulness = output.lineSequence()
+            .firstOrNull { it.contains("mWakefulness=") }
+            ?.substringAfter("mWakefulness=")
+            ?.trim()
+        val poweredOnValues = Regex("isPoweredOn=(\\d)")
+            .findAll(output)
+            .mapNotNull { it.groupValues[1].toIntOrNull() }
+            .toList()
+        val displayPoweredOn = when {
+            poweredOnValues.isNotEmpty() -> poweredOnValues.any { it == 1 }
+            output.contains("powerMode=On") -> true
+            output.contains("powerMode=Off") -> false
+            else -> null
+        }
+        return ScreenPowerSnapshot(
+            // 查询失败时保持守护，避免 transient shell 故障导致息屏模式意外退出
+            systemAwake = wakefulness == null || wakefulness.equals("Awake", ignoreCase = true),
+            displayPoweredOn = displayPoweredOn,
+        )
     }
 
     // Android 14+ 需要从 services.jar 加载 DisplayControl 获取 display token
@@ -108,8 +157,8 @@ object ScreenControlHelper {
      * 设置屏幕电源模式
      *
      * 按优先级依次尝试：
-     * 1. cmd display power-off/power-on（Android 15+，走 DisplayManagerService）
-     * 2. SurfaceControl.setDisplayPowerMode() 反射（Android ≤14）
+     * 1. SurfaceControl.setDisplayPowerMode() 反射（硬件级，最稳定）
+     * 2. cmd display power-off/power-on（Android 15+，走 DisplayManagerService）
      * 3. settings put system screen_brightness（最终 fallback）
      *
      * @param turnOff true 熄屏，false 亮屏
@@ -120,7 +169,8 @@ object ScreenControlHelper {
         //    Android 14+ 通过 DisplayControl 获取 token，Android <14 用旧 API
         val surfaceControlOk = trySetDisplayPowerModeViaSurfaceControl(turnOff)
         if (surfaceControlOk) {
-            // 硬件级关屏成功，不需要守护线程
+            // SurfaceControl 硬件级关屏不会被普通输入注入重新点亮，不需要守护线程；
+            // 这里仅记录息屏模式状态，供 UI/API 查询。
             if (turnOff) keepScreenOff.set(true) else stopScreenOffGuard()
             return true
         }
@@ -164,15 +214,33 @@ object ScreenControlHelper {
     // 保存保持唤醒前的 screen_off_timeout，用于关闭时恢复
     private var savedScreenOffTimeoutForStayAwake: String = ""
 
+    private fun restoreScreenOffTimeoutForDisplay(reason: String) {
+        if (savedScreenOffTimeoutForDisplay.isEmpty()) return
+        val timeout = savedScreenOffTimeoutForDisplay.toLongOrNull() ?: 120000L
+        execShell("settings put system screen_off_timeout $timeout")
+        savedScreenOffTimeoutForDisplay = ""
+        Log.d(TAG, "restored screen_off_timeout=$timeout, reason=$reason")
+    }
+
+    /**
+     * cmd display power-off 设置的是覆盖状态。AOSP 后续语义要求用 power-reset
+     * 移除覆盖并恢复系统认为应有的电源状态；旧系统没有该命令时回退 power-on。
+     */
+    private fun resetCmdDisplayPowerOverride(): ShellResult {
+        val resetResult = execShell("cmd display power-reset 0")
+        if (resetResult.ok) return resetResult
+        return execShell("cmd display power-on 0")
+    }
+
     /**
      * 通过 cmd display power-off/power-on 控制屏幕电源
      *
      * Android 15 (SDK 35) 起可用，走 DisplayManagerService，
      * 真正关闭屏幕硬件而不触发系统锁屏。
      *
-     * 为防止系统自动唤醒屏幕（触摸、通知等），熄屏时同步：
-     * - 将 screen_off_timeout 设为最大值，阻止超时唤醒
-     * 亮屏时恢复该设置。
+     * 为保持系统 Awake、避免正常休眠触发锁屏，熄屏时同步：
+     * - 将 screen_off_timeout 设为最大值
+     * 亮屏或用户主动让系统睡眠时恢复该设置。
      */
     private fun setDisplayPowerModeViaCmdDisplay(turnOff: Boolean): Boolean {
         return try {
@@ -182,7 +250,7 @@ object ScreenControlHelper {
                     savedScreenOffTimeoutForDisplay = execShell("settings get system screen_off_timeout")
                         .result.trim()
                 }
-                // 设置超长超时防止系统自动唤醒
+                // 设置超长超时，避免系统按正常超时进入睡眠/锁屏
                 execShell("settings put system screen_off_timeout $STAY_AWAKE_TIMEOUT_MS")
                 // 关闭屏幕
                 val result = execShell("cmd display power-off 0")
@@ -195,17 +263,10 @@ object ScreenControlHelper {
             } else {
                 // 停止守护线程
                 stopScreenOffGuard()
-                // 开启屏幕
-                val result = execShell("cmd display power-on 0")
-                // 未保持唤醒时恢复原始 screen_off_timeout
-                if (!isStayAwake()) {
-                    val timeout = savedScreenOffTimeoutForDisplay.toLongOrNull() ?: 120000L
-                    execShell("settings put system screen_off_timeout $timeout")
-                    savedScreenOffTimeoutForDisplay = ""
-                    Log.d(TAG, "screen on via cmd display power-on, ok=${result.ok}, restored timeout=$timeout")
-                } else {
-                    Log.d(TAG, "screen on via cmd display power-on, ok=${result.ok}, stayAwake keep max timeout")
-                }
+                // 开启屏幕：优先移除 power-off 覆盖状态，旧系统回退 power-on
+                val result = resetCmdDisplayPowerOverride()
+                restoreScreenOffTimeoutForDisplay("cmd display power reset/on")
+                Log.d(TAG, "screen on via cmd display reset/on, ok=${result.ok}")
                 result.ok
             }
         } catch (e: Throwable) {

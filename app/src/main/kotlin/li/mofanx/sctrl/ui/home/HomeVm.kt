@@ -20,22 +20,14 @@ class HomeVm : BaseViewModel() {
     }
 
     /**
-     * 首页 resume 时调用：如果远端仍在守护但屏幕实际已开启（用户解锁回来了），
-     * 主动停止息屏并同步 UI。
+     * 首页 resume 时只同步状态，不主动改变屏幕电源。
+     * 亮屏必须通过用户手动电源键或显式调用 UI/API 触发。
      */
     fun onPageResume() {
         viewModelScope.launch(Dispatchers.IO) {
             val ctx = shizukuContextFlow.value
             if (ctx.serviceWrapper == null) return@launch
-            val remoteScreenOff = ctx.isKeepingScreenOff()
-            if (remoteScreenOff) {
-                // 守护线程还在，但用户已经解锁回到 App 了，说明用户想亮屏
-                // 主动停止息屏模式
-                ctx.setDisplayPowerMode(false)
-                screenOffFlow.value = false
-            } else {
-                screenOffFlow.value = false
-            }
+            screenOffFlow.value = ctx.isKeepingScreenOff()
             // 同步远端保持唤醒状态，避免用户在其他地方修改了设置
             stayAwakeFlow.value = ctx.isStayAwake()
         }
